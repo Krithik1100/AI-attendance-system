@@ -8,6 +8,9 @@ import time
 import base64
 import numpy as np
 from attendance_system import AttendanceSystem
+import os # Ensure os is imported globally
+import re # Ensure re is imported globally
+from collections import deque # Import deque for thread-safe queue
 
 # Check if face recognition is available
 try:
@@ -18,6 +21,8 @@ try:
 except ImportError:
     FACE_RECOGNITION_AVAILABLE = False
 
+print(f"[DEBUG] FACE_RECOGNITION_AVAILABLE: {FACE_RECOGNITION_AVAILABLE}")
+
 app = Flask(__name__)
 
 # Global variables for camera stream
@@ -26,18 +31,19 @@ attendance_system = None
 enrollment_system = None
 streaming = False
 stream_thread = None
-
+frame_queue = deque(maxlen=1) # Queue to hold the latest frame for video streaming
+stop_event = threading.Event() # Event to signal the streaming thread to stop
 class WebEnrollmentSystem:
+    
     def __init__(self):
         self.cap = None
         self.student_folder = None
         self.image_count = 0
         self.CAMERA_ROTATION = None
+        self.is_capturing = False # New flag
         
     def start_capture(self, roll_number, student_name, video_source):
         """Start capture session for student enrollment"""
-        import re
-        import os
         
         # Sanitize folder name
         def sanitize_filename(name):
@@ -55,30 +61,42 @@ class WebEnrollmentSystem:
         self.image_count = len([f for f in os.listdir(self.student_folder) if f.endswith(('.jpg', '.jpeg', '.png'))])
         
         # Start camera
-        self.cap = cv2.VideoCapture(video_source)
+        # Start camera
+        # Explicitly try CAP_DSHOW backend for Windows to avoid issues
+        if video_source == 0:
+            self.cap = cv2.VideoCapture(video_source, cv2.CAP_DSHOW)
+        else:
+            self.cap = cv2.VideoCapture(video_source)
         
         if self.cap.isOpened():
+            print(f"[DEBUG] WebEnrollmentSystem: Camera opened successfully with source {video_source} (Backend: {'CAP_DSHOW' if video_source == 0 else 'Default'})")
             # Optimize camera settings
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            # Try setting a common codec
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
+            time.sleep(0.5) # Add a small delay to allow camera to warm up
             
             # Set rotation based on camera type
             if isinstance(video_source, str) and "http" in video_source:
                 self.CAMERA_ROTATION = cv2.ROTATE_90_COUNTERCLOCKWISE
             else:
                 self.CAMERA_ROTATION = None
-                
+            
+            self.is_capturing = True # Set flag to True
             return True
         return False
     
     def get_frame(self):
         """Get current frame for enrollment"""
-        if not self.cap or not self.cap.isOpened():
+        if not self.is_capturing or not self.cap or not self.cap.isOpened(): # Check flag
+            print("[DEBUG] WebEnrollmentSystem: Camera not opened or not available, or capturing stopped.")
             return None
             
         ret, frame = self.cap.read()
         if not ret:
+            print("[DEBUG] WebEnrollmentSystem: Failed to grab frame.")
             return None
             
         # Apply rotation if needed
@@ -100,9 +118,14 @@ class WebEnrollmentSystem:
     
     def stop_capture(self):
         """Stop capture session"""
+        self.is_capturing = False # Set flag to False
         if self.cap:
-            self.cap.release()
-            self.cap = None
+            try:
+                self.cap.release()
+            except Exception as e:
+                print(f"[ERROR] Error releasing enrollment camera: {e}")
+            finally:
+                self.cap = None
 
 class WebAttendanceSystem(AttendanceSystem):
     def __init__(self):
@@ -114,20 +137,30 @@ class WebAttendanceSystem(AttendanceSystem):
         self.process_every_n_frames = 5  # Process face recognition every 5th frame
         self.last_recognitions = []
         self.recognition_cooldown = {}  # Prevent spam recognition
+        self.camera_start_time = None # New attribute to store camera start time
+        self.is_capturing = False # New flag
         
     def start_camera(self, video_source):
         """Start camera for web streaming"""
-        self.cap = cv2.VideoCapture(video_source)
+        # Explicitly try CAP_DSHOW backend for Windows to avoid issues
+        if video_source == 0:
+            self.cap = cv2.VideoCapture(video_source, cv2.CAP_DSHOW)
+        else:
+            self.cap = cv2.VideoCapture(video_source)
         
         # Optimize camera settings for better performance
         if self.cap.isOpened():
+            print(f"[DEBUG] WebAttendanceSystem: Camera opened successfully with source {video_source} (Backend: {'CAP_DSHOW' if video_source == 0 else 'Default'})")
             # Set buffer size to reduce lag
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            # Set reasonable resolution for better performance
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             # Set FPS
             self.cap.set(cv2.CAP_PROP_FPS, 30)
+            # Try setting a common codec
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
+            time.sleep(0.5) # Add a small delay to allow camera to warm up
+            self.camera_start_time = datetime.now() # Set camera start time
         
         # Set rotation based on camera type
         if isinstance(video_source, str) and "http" in video_source:
@@ -135,128 +168,72 @@ class WebAttendanceSystem(AttendanceSystem):
         else:
             self.CAMERA_ROTATION = None
             
-        return self.cap.isOpened()
+        self.is_capturing = self.cap.isOpened() # Set flag to True if camera opened
+        return self.is_capturing
     
     def get_frame(self):
         """Get current frame with optimized face recognition"""
-        if not hasattr(self, 'cap') or not self.cap.isOpened():
+        if not self.is_capturing or not hasattr(self, 'cap') or not self.cap.isOpened(): # Check flag
+            print("[DEBUG] WebAttendanceSystem: Camera not opened or not available, or capturing stopped.")
             return None
             
         ret, frame = self.cap.read()
         if not ret:
+            print("[DEBUG] WebAttendanceSystem: Failed to grab frame.")
             return None
             
         # Apply rotation if needed
         if self.CAMERA_ROTATION is not None:
             frame = cv2.rotate(frame, self.CAMERA_ROTATION)
             
-        self.frame_count += 1
+            self.frame_count += 1
         
         # Only process face recognition every N frames to reduce lag
         if self.frame_count % self.process_every_n_frames == 0:
-            # Get current status based on time
-            current_hour = datetime.now().hour
-            current_status = "Present" if current_hour < 12 else "Late"
+            # Determine current status based on camera start time
+            current_status = "Late" # Default to Late
+            if self.camera_start_time:
+                elapsed_time = datetime.now() - self.camera_start_time
+                if elapsed_time < timedelta(minutes=10):
+                    current_status = "Present"
             
             # Recognize faces on smaller frame for speed
             small_frame = cv2.resize(frame, (320, 240))
-            recognitions = self.recognize_face_optimized(small_frame, frame.shape)
+            # Use the recognize_face method from the parent class
+            recognitions = super().recognize_face(small_frame) 
             
-            # Update last recognitions
-            self.last_recognitions = recognitions
+            # Update last recognitions, converting float32 to float for JSON serialization
+            self.last_recognitions = []
+            for rec in recognitions:
+                rec['confidence'] = float(rec['confidence']) # Convert float32 to float
+                self.last_recognitions.append(rec)
+            print(f"[DEBUG] WebAttendanceSystem.get_frame: Faces detected: {len(self.last_recognitions)}")
             
-            # Save attendance with cooldown to prevent spam
             current_time = time.time()
-            for recognition in recognitions:
+            for recognition in self.last_recognitions:
                 name = recognition['name']
-                if name not in self.recognition_cooldown or (current_time - self.recognition_cooldown[name]) > 10:
+                if name != "Unknown" and (name not in self.recognition_cooldown or (current_time - self.recognition_cooldown[name]) > 10):
                     self.save_attendance(name, current_status)
                     self.recognition_cooldown[name] = current_time
         
         # Always draw the last known recognitions for smooth display
-        display_frame = self.draw_recognitions(frame, self.last_recognitions, 
-                                             "Present" if datetime.now().hour < 12 else "Late")
+        display_frame = self.draw_recognitions(frame, self.last_recognitions, current_status)
             
         return display_frame
     
-    def recognize_face_optimized(self, small_frame, original_shape):
-        """Optimized face recognition for web streaming"""
-        if not FACE_RECOGNITION_AVAILABLE:
-            return self.demo_face_detection(small_frame, original_shape)
-        
-        try:
-            faces = self.ai_app.get(small_frame)
-            recognitions = []
-            
-            # Scale factors for bbox conversion
-            scale_x = original_shape[1] / small_frame.shape[1]
-            scale_y = original_shape[0] / small_frame.shape[0]
-            
-            for face in faces:
-                # Scale bbox back to original size
-                bbox = face.bbox
-                scaled_bbox = [
-                    bbox[0] * scale_x,
-                    bbox[1] * scale_y,
-                    bbox[2] * scale_x,
-                    bbox[3] * scale_y
-                ]
-                
-                # Get face embedding
-                embedding = face.embedding
-                normalized_embedding = embedding / np.linalg.norm(embedding)
-                query_embedding = np.expand_dims(normalized_embedding, axis=0).astype('float32')
-                
-                # Search in face database
-                distances, indices = self.index.search(query_embedding, 1)
-                similarity = distances[0][0]
-                match_index = indices[0][0]
-                
-                if similarity > self.SIMILARITY_THRESHOLD:
-                    recognized_name = self.db_names[match_index]
-                    recognitions.append({
-                        'name': recognized_name,
-                        'bbox': scaled_bbox,
-                        'confidence': similarity
-                    })
-            
-            return recognitions
-        except Exception as e:
-            print(f"[WARNING] Face recognition error: {e}")
-            return []
-    
-    def demo_face_detection(self, small_frame, original_shape):
-        """Optimized demo face detection"""
-        face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
-        faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-        
-        # Scale factors
-        scale_x = original_shape[1] / small_frame.shape[1]
-        scale_y = original_shape[0] / small_frame.shape[0]
-        
-        recognitions = []
-        for (x, y, w, h) in faces:
-            # Scale bbox to original size
-            scaled_bbox = [x * scale_x, y * scale_y, (x + w) * scale_x, (y + h) * scale_y]
-            
-            demo_names = ["Demo Student", "Test User", "Sample Person"]
-            import random
-            demo_name = random.choice(demo_names)
-            
-            recognitions.append({
-                'name': demo_name,
-                'bbox': scaled_bbox,
-                'confidence': 0.85
-            })
-        
-        return recognitions
+    # The recognize_face_optimized method is no longer needed as we are using the parent's recognize_face
+    # The demo_face_detection method is also handled by the parent class
     
     def stop_camera(self):
         """Stop camera"""
-        if hasattr(self, 'cap'):
-            self.cap.release()
-
+        self.is_capturing = False # Set flag to False
+        if hasattr(self, 'cap') and self.cap:
+            try:
+                self.cap.release()
+            except Exception as e:
+                print(f"[ERROR] Error releasing attendance camera: {e}")
+            finally:
+                self.cap = None
 @app.route('/')
 def index():
     """Main dashboard"""
@@ -280,15 +257,18 @@ def enroll():
 @app.route('/api/camera/start', methods=['POST'])
 def start_camera():
     """Start camera stream"""
-    global attendance_system, streaming
+    global attendance_system, streaming, stream_thread, frame_queue, stop_event
     
     data = request.get_json()
     camera_type = data.get('camera_type', '0')
     ip_address = data.get('ip_address', '192.168.29.28')
     
+    # Ensure stop_event is cleared before starting a new stream
+    stop_event.clear()
+    
     # Determine video source
     if camera_type == '0':
-        video_source = 0
+        video_source = 0 # Changed from -1 to 0 for default camera
     else:
         video_source = f"http://{ip_address}:4747/video"
     
@@ -296,32 +276,52 @@ def start_camera():
         attendance_system = WebAttendanceSystem()
         if attendance_system.start_camera(video_source):
             streaming = True
+            # Clear the queue before starting
+            frame_queue.clear()
+            # Start the frame generation in a separate thread
+            stream_thread = threading.Thread(target=generate_frames_background, daemon=True)
+            stream_thread.start()
+            print(f"[DEBUG] start_camera API: streaming set to {streaming}, stream_thread started.")
             return jsonify({'success': True, 'message': 'Camera started successfully'})
         else:
+            print(f"[DEBUG] start_camera API: Failed to connect to camera, streaming is {streaming}")
             return jsonify({'success': False, 'message': 'Failed to connect to camera'})
     except Exception as e:
+        print(f"[ERROR] Error in start_camera API: {e}") # Add debug print for exceptions
         return jsonify({'success': False, 'message': str(e)})
 
 @app.route('/api/camera/stop', methods=['POST'])
 def stop_camera():
     """Stop camera stream"""
-    global attendance_system, streaming
+    global attendance_system, streaming, stream_thread, stop_event
     
     streaming = False
+    stop_event.set() # Signal the streaming thread to stop
+    
+    if stream_thread and stream_thread.is_alive():
+        stream_thread.join(timeout=5) # Give thread a moment to stop
+        if stream_thread.is_alive():
+            print("[WARNING] Stream thread did not terminate gracefully.")
+    
     if attendance_system:
         attendance_system.stop_camera()
         attendance_system = None
     
-    return jsonify({'success': True, 'message': 'Camera stopped'})
+    print(f"[DEBUG] stop_camera API: streaming set to {streaming}, stream_thread stopped.")
+    return jsonify({'success': True, 'message': 'Camera stopped successfully'}) # Ensure a consistent message
 
-def generate_frames():
-    """Generate frames for video stream with optimized encoding"""
-    global attendance_system, enrollment_system, streaming
+# This function will run in a separate thread
+def generate_frames_background():
+    global attendance_system, enrollment_system, streaming, frame_queue, stop_event
     
-    while streaming:
+    print(f"[DEBUG] generate_frames_background: Function entered, streaming is {streaming}")
+    while not stop_event.is_set(): # Loop while stop_event is not set
         frame = None
         
         # Get frame from active system
+        # Check streaming flag as well, in case stop_event is not immediately set
+        if not streaming:
+            break
         if attendance_system:
             frame = attendance_system.get_frame()
         elif enrollment_system:
@@ -337,13 +337,40 @@ def generate_frames():
                 frame = cv2.resize(frame, (new_width, new_height))
             
             # Encode frame as JPEG with optimized quality
-            encode_params = [cv2.IMWRITE_JPEG_QUALITY, 80]  # Reduce quality for speed
+            encode_params = [cv2.IMWRITE_JPEG_QUALITY, 70]  # Reduce quality for speed
             ret, buffer = cv2.imencode('.jpg', frame, encode_params)
             if ret:
                 frame_bytes = buffer.tobytes()
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        time.sleep(0.033)  # ~30 FPS
+                # Put the latest frame into the queue
+                if len(frame_queue) == frame_queue.maxlen:
+                    frame_queue.popleft() # Remove oldest frame if queue is full
+                frame_queue.append(frame_bytes)
+                print("[DEBUG] generate_frames_background: Frame encoded and queued successfully.")
+            else:
+                print("[DEBUG] generate_frames_background: Failed to encode frame.")
+        else:
+            # If no frame is available, wait a bit to prevent busy-waiting
+            time.sleep(0.01) # Small sleep to yield control
+            print("[DEBUG] generate_frames_background: Frame is None, sleeping.")
+    print("[DEBUG] generate_frames_background: Exiting loop.")
+
+def generate_frames():
+    """Generator function for video streaming route, pulls frames from queue"""
+    global streaming, frame_queue
+    
+    print(f"[DEBUG] generate_frames (video_feed): Function entered, streaming is {streaming}")
+    while streaming:
+        if frame_queue:
+            frame_bytes = frame_queue.popleft()
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            # Explicitly flush the response to ensure immediate sending
+            import sys
+            sys.stdout.flush()
+        else:
+            # If no frames are available, wait a bit before checking again
+            time.sleep(0.1)
+    print("[DEBUG] generate_frames (video_feed): Exiting loop, streaming is False.")
 
 @app.route('/video_feed')
 def video_feed():
@@ -430,25 +457,41 @@ def get_attendance_range():
 
 @app.route('/api/students')
 def get_students():
-    """Get list of enrolled students"""
+    """Get list of enrolled students with their registration numbers"""
     try:
         import pickle
         with open('face_bank.pkl', 'rb') as f:
             face_bank = pickle.load(f)
-        students = face_bank['names']
-        return jsonify({'students': list(set(students))})
+        
+        # Assuming face_bank['student_info'] is a list of dicts like [{'reg_no': '12', 'name': 'pp'}]
+        student_info_list = face_bank.get('student_info', [])
+        
+        # Extract unique student names and their reg_no
+        unique_students = {}
+        for student in student_info_list:
+            if student['name'] not in unique_students:
+                unique_students[student['name']] = student['reg_no']
+        
+        # Format for display, e.g., "12 - pp"
+        formatted_students = [f"{reg_no} - {name}" for name, reg_no in unique_students.items()]
+
+        return jsonify({'students': formatted_students})
     except FileNotFoundError:
         return jsonify({'students': []})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/api/performance')
 def get_performance():
     """Get system performance stats"""
     global attendance_system
     
+    print(f"[DEBUG] API /api/performance called. attendance_system is {'not None' if attendance_system else 'None'}. FACE_RECOGNITION_AVAILABLE: {FACE_RECOGNITION_AVAILABLE}")
+    
     if attendance_system:
         return jsonify({
-            'frame_count': getattr(attendance_system, 'frame_count', 0),
-            'process_interval': getattr(attendance_system, 'process_every_n_frames', 5),
+            'frame_count': int(getattr(attendance_system, 'frame_count', 0)),
+            'process_interval': int(getattr(attendance_system, 'process_every_n_frames', 5)),
             'face_recognition_available': FACE_RECOGNITION_AVAILABLE,
             'streaming': streaming,
             'last_recognitions': getattr(attendance_system, 'last_recognitions', []),
@@ -474,10 +517,18 @@ def get_face_events():
         for recognition in attendance_system.last_recognitions:
             events.append({
                 'name': recognition['name'],
-                'confidence': recognition['confidence'],
+                'confidence': float(recognition['confidence']), # Convert float32 to float
                 'timestamp': datetime.now().isoformat(),
-                'status': "Present" if datetime.now().hour < 12 else "Late"
+                'status': "Late" # Default status
             })
+        
+        # Determine current status based on camera start time for the API response
+        if attendance_system.camera_start_time:
+            elapsed_time = datetime.now() - attendance_system.camera_start_time
+            if elapsed_time < timedelta(minutes=10):
+                for event in events:
+                    event['status'] = "Present"
+        
         return jsonify({'events': events})
     else:
         return jsonify({'events': []})
@@ -485,7 +536,7 @@ def get_face_events():
 @app.route('/api/enrollment/start', methods=['POST'])
 def start_enrollment():
     """Start student enrollment session"""
-    global enrollment_system, streaming
+    global enrollment_system, streaming, stream_thread, frame_queue, stop_event
     
     data = request.get_json()
     roll_number = data.get('roll_number')
@@ -493,12 +544,15 @@ def start_enrollment():
     camera_type = data.get('camera_type', '0')
     ip_address = data.get('ip_address', '192.168.29.28')
     
+    # Ensure stop_event is cleared before starting a new stream
+    stop_event.clear()
+    
     if not roll_number or not student_name:
         return jsonify({'success': False, 'message': 'Roll number and student name are required'})
     
     # Determine video source
     if camera_type == '0':
-        video_source = 0
+        video_source = 0 # Changed from -1 to 0 for default camera
     else:
         video_source = f"http://{ip_address}:4747/video"
     
@@ -510,29 +564,44 @@ def start_enrollment():
         enrollment_system = WebEnrollmentSystem()
         if enrollment_system.start_capture(roll_number, student_name, video_source):
             streaming = True
+            # Clear the queue before starting
+            frame_queue.clear()
+            # Start the frame generation in a separate thread
+            stream_thread = threading.Thread(target=generate_frames_background, daemon=True)
+            stream_thread.start()
+            print(f"[DEBUG] start_enrollment API: streaming set to {streaming}, stream_thread started.")
             return jsonify({
                 'success': True, 
                 'message': f'Enrollment started for {student_name}',
                 'existing_count': enrollment_system.image_count
             })
         else:
+            print(f"[DEBUG] start_enrollment API: Failed to connect to camera, streaming is {streaming}")
             return jsonify({'success': False, 'message': 'Failed to connect to camera'})
     except Exception as e:
+        print(f"[ERROR] Error in start_enrollment API: {e}") # Add debug print for exceptions
         return jsonify({'success': False, 'message': str(e)})
 
 @app.route('/api/enrollment/stop', methods=['POST'])
 def stop_enrollment():
     """Stop enrollment session"""
-    global enrollment_system, streaming
+    global enrollment_system, streaming, stream_thread, stop_event
     
     streaming = False
+    stop_event.set() # Signal the streaming thread to stop
+    
+    if stream_thread and stream_thread.is_alive():
+        stream_thread.join(timeout=1) # Give thread a moment to stop
+        if stream_thread.is_alive():
+            print("[WARNING] Enrollment stream thread did not terminate gracefully.")
+            
     if enrollment_system:
         enrollment_system.stop_capture()
         count = enrollment_system.image_count
         enrollment_system = None
         return jsonify({'success': True, 'message': f'Enrollment stopped. {count} images captured.'})
     
-    return jsonify({'success': True, 'message': 'Enrollment stopped'})
+    return jsonify({'success': True, 'message': 'Enrollment stopped successfully'}) # Ensure a consistent message
 
 @app.route('/api/enrollment/capture', methods=['POST'])
 def capture_enrollment_image():
@@ -573,4 +642,6 @@ def rebuild_face_bank():
         return jsonify({'success': False, 'message': f'Error: {str(e)}'})
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # Running with threaded=True to allow concurrent handling of requests and background streaming
+    # This might resolve camera stopping issues by preventing the main thread from blocking.
+    app.run(debug=True, host='0.0.0.0', port=5000, threaded=True, use_reloader=False)

@@ -114,9 +114,9 @@
                         
                         <!-- Status Indicator -->
                         <div class="absolute bottom-4 left-4">
-                            <div :class="currentStatus === 'Present' ? 'bg-green-500' : 'bg-orange-500'" 
+                            <div :class="systemStatus === 'Present' ? 'bg-green-500' : 'bg-orange-500'" 
                                  class="text-white px-3 py-2 rounded-lg shadow-lg">
-                                <span class="font-medium" x-text="`Status: ${currentStatus}`"></span>
+                                <span class="font-medium" x-text="`Status: ${systemStatus}`"></span>
                             </div>
                         </div>
                     </div>
@@ -155,8 +155,8 @@
                     </div>
                     <div class="flex justify-between items-center">
                         <span class="text-gray-600">Status</span>
-                        <span :class="currentStatus === 'Present' ? 'text-green-600' : 'text-orange-600'" 
-                              class="font-semibold" x-text="currentStatus"></span>
+                        <span :class="systemStatus === 'Present' ? 'text-green-600' : 'text-orange-600'" 
+                              class="font-semibold" x-text="systemStatus"></span>
                     </div>
                     <div class="flex justify-between items-center">
                         <span class="text-gray-600">Camera</span>
@@ -233,7 +233,7 @@ function liveAttendance() {
         summary: { Present: 0, Late: 0, Total: 0 },
         recentRecords: [],
         currentTime: '',
-        currentStatus: 'Present',
+        systemStatus: 'Inactive', // New property for overall system status
         performance: {},
         notifications: [],
         lastFaceCount: 0,
@@ -241,13 +241,11 @@ function liveAttendance() {
         
         init() {
             this.updateTime();
-            this.updateStatus();
             this.loadTodayData();
             
             // Update time every second
             setInterval(() => {
                 this.updateTime();
-                this.updateStatus();
             }, 1000);
             
             // Refresh data every 5 seconds when streaming
@@ -261,11 +259,6 @@ function liveAttendance() {
         
         updateTime() {
             this.currentTime = new Date().toLocaleTimeString();
-        },
-        
-        updateStatus() {
-            const hour = new Date().getHours();
-            this.currentStatus = hour < 12 ? 'Present' : 'Late';
         },
         
         async toggleCamera() {
@@ -295,6 +288,11 @@ function liveAttendance() {
                     this.isStreaming = true;
                     this.message = data.message;
                     this.messageType = 'success';
+                    // Force refresh the video feed image
+                    const videoFeedImg = document.querySelector('img[src="/video_feed"]');
+                    if (videoFeedImg) {
+                        videoFeedImg.src = "/video_feed?" + new Date().getTime();
+                    }
                 } else {
                     this.message = data.message;
                     this.messageType = 'error';
@@ -335,6 +333,8 @@ function liveAttendance() {
                 
                 this.lastFaceCount = data.faces_detected;
                 this.performance = data;
+                console.log('Performance data received:', this.performance);
+                console.log('FACE_RECOGNITION_AVAILABLE from backend:', this.performance.face_recognition_available);
             } catch (error) {
                 console.error('Error loading performance data:', error);
             }
@@ -357,6 +357,13 @@ function liveAttendance() {
                 this.lastRecognitionCount = data.records.length;
                 this.summary = data.summary;
                 this.recentRecords = data.records;
+
+                // Update systemStatus based on the most recent record
+                if (this.recentRecords.length > 0) {
+                    this.systemStatus = this.recentRecords[0].status;
+                } else {
+                    this.systemStatus = 'Inactive'; // Default if no records
+                }
             } catch (error) {
                 console.error('Error loading attendance data:', error);
             }
@@ -376,14 +383,8 @@ function liveAttendance() {
             
             // Auto-hide after 4 seconds
             setTimeout(() => {
-                const index = this.notifications.findIndex(n => n.id === id);
-                if (index > -1) {
-                    this.notifications[index].show = false;
-                    // Remove from array after animation
-                    setTimeout(() => {
-                        this.notifications.splice(index, 1);
-                    }, 300);
-                }
+                // Filter out the notification directly
+                this.notifications = this.notifications.filter(n => n.id !== id);
             }, 4000);
         }
     }
